@@ -1,0 +1,176 @@
+# =============================================================================
+#  Friday Night Funkin' для Android С РЕДАКТОРАМИ (Chart / Stage / Animation / Camera)
+#
+#  Берёт официальные исходники FunkinCrew/Funkin и собирает Android-приложение,
+#  в котором включены те же редакторы, что в ПК-версии (тот же код, те же окна).
+#  Шаги повторяют официальную инструкцию (docs/COMPILING.md, COMPILING_MOBILE.md)
+#  и официальный CI игры. Запускается вручную: Actions -> Run workflow.
+#
+#  Кладётся в репозиторий по пути:  .github/workflows/build-android-with-editors.yml
+# =============================================================================
+name: Funkin Android with editors
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Ветка/тег игры: preview/public-playtest (0.9 превью), preview/bgfx или v0.8.7 (стабильная)"
+        required: true
+        default: "preview/public-playtest"
+      build_type:
+        description: "debug = надёжнее (рекомендую для первого раза), release = быстрее в игре"
+        required: true
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      HAXE_VERSION: "4.3.7"
+      NEKO_VERSION: "2.4.1"
+      NEKO_TAG: "v2-4-1"
+      SOURCE_REF: ${{ inputs.source_ref }}
+      BUILD_TYPE: ${{ inputs.build_type }}
+      # Включаем редакторы: официальный project.hxp выключает их на мобильных,
+      # но не перебивает флаги, заданные явно (см. FeatureFlag.apply в project.hxp).
+      EDITOR_FLAGS: "-DFEATURE_HAXEUI -DFEATURE_CHART_EDITOR -DFEATURE_STAGE_EDITOR -DFEATURE_ANIMATION_EDITOR -DFEATURE_CAMERA_EDITOR -DEXCLUDE_ARMV7"
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Get Funkin source
+        run: |
+          git config --global advice.detachedHead false
+          git clone --depth 1 --branch "$SOURCE_REF" https://github.com/FunkinCrew/Funkin.git funkin
+          cd funkin
+          git submodule update --init --depth 1 assets
+          git log -1 --format='Building %h  %cd  %s'
+
+      - name: Make it a separate app (own package name and label)
+        working-directory: funkin
+        run: |
+          sed -i 's/static final PACKAGE_NAME:String = "me.funkin.fnf";/static final PACKAGE_NAME:String = "me.funkin.fnf.editors";/' project.hxp
+          sed -i 's/static final TITLE_MOBILE:String = "FNF";/static final TITLE_MOBILE:String = "FNF Editors";/' project.hxp
+          grep -n 'PACKAGE_NAME:String\|TITLE_MOBILE:String' project.hxp
+          grep -q 'me.funkin.fnf.editors' project.hxp || echo "::warning::package name was not patched - uninstall the official app before installing this one"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK parts (versions from the official docs)
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "build-tools;35.0.0" "ndk;29.0.13113456" "platforms;android-29" "platforms;android-35"
+          ls "$ANDROID_HOME/ndk"
+
+      - name: Install system packages for the Lime tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make libgl1-mesa-dev libglu1-mesa-dev libx11-dev libxext-dev libxi-dev libxinerama-dev libxrandr-dev libxcursor-dev libxss-dev libxfixes-dev libxkbcommon-dev libwayland-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libdrm-dev libgbm-dev libffi-dev
+
+      - name: Install Haxe and Neko
+        run: |
+          mkdir -p "$HOME/hx" && cd "$HOME/hx"
+          curl -fsSL -o haxe.tgz "https://github.com/HaxeFoundation/haxe/releases/download/${HAXE_VERSION}/haxe-${HAXE_VERSION}-linux64.tar.gz"
+          curl -fsSL -o neko.tgz "https://github.com/HaxeFoundation/neko/releases/download/${NEKO_TAG}/neko-${NEKO_VERSION}-linux64.tar.gz"
+          mkdir haxe neko
+          tar -xzf haxe.tgz -C haxe --strip-components=1
+          tar -xzf neko.tgz -C neko --strip-components=1
+          echo "$HOME/hx/haxe" >> "$GITHUB_PATH"
+          echo "$HOME/hx/neko" >> "$GITHUB_PATH"
+          echo "HAXE_STD_PATH=$HOME/hx/haxe/std" >> "$GITHUB_ENV"
+          echo "NEKOPATH=$HOME/hx/neko" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/hx/neko:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Check Haxe
+        run: |
+          haxe --version
+          neko -version
+
+      # --- Библиотеки: ровно как в официальном CI игры (.github/workflows/build-game.yml) ---
+      - name: Install Haxe libraries (hmm)
+        working-directory: funkin
+        run: |
+          haxelib setup "$HOME/haxelib-global"
+          haxelib --never newrepo
+          haxelib --global git haxelib https://github.com/FunkinCrew/haxelib.git
+          haxelib --global git hmm https://github.com/FunkinCrew/hmm.git
+          haxelib --global run hmm install -q
+          haxelib --global fixrepo
+          haxelib --global list
+          pushd .haxelib/hxcpp/git/tools/hxcpp && haxe compile.hxml && popd
+
+      - name: Make sure Lime native sources are complete
+        working-directory: funkin
+        run: |
+          git -C .haxelib/lime/git submodule update --init --recursive --depth 1 || echo "submodules already in place"
+
+      - name: Set up Lime for Android
+        working-directory: funkin
+        run: |
+          haxelib --always run lime setup || echo "lime setup returned non-zero, continuing"
+          haxelib run lime rebuild hxcpp
+          haxelib run lime rebuild cpp -64
+          haxelib run lime config ANDROID_SDK "$ANDROID_HOME"
+          haxelib run lime config ANDROID_NDK_ROOT "$ANDROID_HOME/ndk/29.0.13113456"
+          haxelib run lime config JAVA_HOME "$JAVA_HOME"
+          haxelib run lime config ANDROID_SETUP true
+
+      - name: Build Lime native libraries for Android
+        working-directory: funkin
+        run: haxelib run lime rebuild android -DEXCLUDE_ARMV7
+
+      - name: Create a temporary signing key (release only)
+        if: ${{ inputs.build_type == 'release' }}
+        working-directory: funkin
+        run: |
+          keytool -genkeypair -keystore "$PWD/editors.keystore" -storetype PKCS12 -alias editors -keyalg RSA -keysize 2048 -validity 10000 -storepass editorspass -keypass editorspass -dname "CN=FNF Editors"
+          {
+            echo "KEYSTORE_PATH=$PWD/editors.keystore"
+            echo "KEYSTORE_ALIAS=editors"
+            echo "KEYSTORE_PASSWORD=editorspass"
+          } > .env
+
+      - name: Build the APK
+        working-directory: funkin
+        run: |
+          FLAGS="$EDITOR_FLAGS"
+          if [ "$BUILD_TYPE" = "release" ]; then
+            FLAGS="-release $FLAGS -DNO_FEATURE_MOBILE_ADVERTISEMENTS -DNO_FEATURE_MOBILE_IAP -DNO_FEATURE_MOBILE_IAR -DNO_FEATURE_MOBILE_AGESIGNALS"
+          else
+            FLAGS="-debug $FLAGS"
+          fi
+          echo "lime build android $FLAGS"
+          haxelib run lime build android $FLAGS -v
+
+      - name: Collect the APK
+        working-directory: funkin
+        run: |
+          mkdir -p ../out
+          find export -name '*.apk' -print
+          APK=$(find export -name '*.apk' -print -quit)
+          test -n "$APK"
+          cp "$APK" "../out/FNF-Editors-${BUILD_TYPE}.apk"
+          ls -lh ../out
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FNF-Editors-APK
+          path: out/*.apk
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
